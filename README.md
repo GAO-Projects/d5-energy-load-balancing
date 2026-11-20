@@ -36,7 +36,7 @@ d5-energy-load-balancing/
             ├── globals.css
             └── page.tsx             
 ```
-Using python for the backend along with JavaScript, TypeScript, and CSS for the front end, this program accurately simulates the D5 project's priority encoding system. 
+Using Python for the backend along with JavaScript, TypeScript, and CSS for the front end, this program accurately simulates the D5 project's priority encoding system. 
 
 If you have any questions regarding the project or development of this project, please feel free to reach out to me via Teams or E-Mail.
 

@@ -39,7 +39,8 @@ The following diagram is the project's directory structure:
 
 ```text
 d5-energy-load-balancing/
-├── docker-compose.yml               
+├── docker-compose.yml
+├── hardware_simulator.py               
 ├── mosquitto/
 │   └── config/
 │       └── mosquitto.conf          
@@ -50,7 +51,8 @@ d5-energy-load-balancing/
 │       ├── main.py                  
 │       ├── config.py                
 │       ├── database.py              
-│       ├── models.py               
+│       ├── models.py
+        ├── schemas.py              
 │       ├── hal/
 │       │   ├── base.py              
 │       │   ├── gao_gateway.py       

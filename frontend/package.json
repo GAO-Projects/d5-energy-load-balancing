@@ -8,10 +8,11 @@
     "start": "next start -p 3000"
   },
   "dependencies": {
-    "next": "14.2.13",
+    "lucide-react": "0.445.0",
+    "next": "^16.4.6",
     "react": "18.3.1",
     "react-dom": "18.3.1",
-    "lucide-react": "0.445.0"
+    "recharts": "^3.11.2"
   },
   "devDependencies": {
     "@types/node": "22.5.5",

@@ -21,7 +21,7 @@ services:
     container_name: d5_mosquitto
     ports:
       - "1883:1883"
-      - "61613:61613" # Default GAO 217030 port compatibility
+      - "61613:61613"
     volumes:
       - ./mosquitto/config/mosquitto.conf:/mosquitto/config/mosquitto.conf
 
@@ -38,16 +38,18 @@ services:
       MQTT_BROKER_HOST: mosquitto
       MQTT_BROKER_PORT: 1883
       MQTT_TOPIC: kbeacon/publish/#
-      HARDWARE_MODE: synthetic        # Switch to 'hardware' when GAO 217030 & USB ESP32 are attached
+      HARDWARE_MODE: synthetic
       SERIAL_PORT: /dev/ttyACM0
       SERIAL_BAUD: 115200
+      DEMO_ID: D5
+      ASSET_ID: station_5_microgrid
+      TARGET_CONTROLLER: esp32s3_station5_ctrl
       DEFAULT_BUDGET_WATTS: 8.0
-      DEMO_TRACK: physical_ai         # 'physical_ai' (closed-loop) or 'aiot' (passive monitoring)
+      STALE_TIMEOUT_SEC: 2.0
+      COMMAND_TTL_SEC: 0.9
+      ALLOWED_SENSOR_MACS: "AA:BB:CC:DD:EE:01=node_5_ch1_essential,AA:BB:CC:DD:EE:02=node_5_ch2_flexible,AA:BB:CC:DD:EE:03=node_5_ch3_aux"
     ports:
       - "8000:8000"
-    # Uncomment below when switching HARDWARE_MODE=hardware on Linux host:
-    # devices:
-    #   - "/dev/ttyACM0:/dev/ttyACM0"
 
   frontend:
     build: ./frontend

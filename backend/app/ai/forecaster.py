@@ -1,52 +1,53 @@
-#Predicts how much energy the D5 station will draw in as the settings on the fan and LED are adjusted
-import numpy as np #Numerical array library
+from collections import deque
+import numpy as np
 from sklearn.linear_model import Ridge
+from app.config import settings
+from app.schemas import SensorEventContract
 
-class PowerDemandForecaster:
-    #
-    #Regularized linear regression (Ridge) predicting 5s and 10s total station watts
-    #from current channel powers, recent demand slope, and candidate PWM duty settings.
-    #Pre-trained on synthetic physical response curves and updated online.
-    #
-    def __init__(self):
-        #Two separate Ridge models
-        self.model_5s = Ridge(alpha=1.0) #strictness of the Ridge penalty
-        self.model_10s = Ridge(alpha=1.0)
-        self.error_margin_watts = 0.38  # Validation-derived 95th percentile residual margin
-        self._fit_initial_synthetic_curves()
 
-    def _fit_initial_synthetic_curves(self):
-        rng = np.random.default_rng(42)
-        X, y5, y10 = [], [], []
-        #Range of 400 operating scenarios
-        for _ in range(400):
-            w_cur = rng.uniform(2.0, 12.5) #Current wattage within the range of 2.0 -> 12.5 W
-            slope = rng.uniform(-1.5, 1.5) #Rate of change in watts per second (-1.5 -> 1.5 W/s)
-            d1 = rng.choice([100]) #PWM cycle for priority fan, must be 100
-            d2 = rng.choice([0, 30, 50, 75, 100])
-            d3 = rng.choice([0, 20, 40, 60, 80, 100])
-            extra = rng.choice([0.0, 2.2], p=[0.8, 0.2]) #80% of the time, this switch is off
+class PowerForecaster:
+    def __init__(self, max_events: int = 150) -> None:
+        self._events: deque[SensorEventContract] = deque(maxlen=max_events)
+        self._latest_by_sensor: dict[str, float] = {}
+        self._history_1hz: deque[float] = deque(maxlen=60)
+        self._model_5s = Ridge(alpha=1.0)
+        self._model_10s = Ridge(alpha=1.0)
 
-            steady_w = (
-                4.0 * ((d1 / 100.0) ** 1.15)
-                + (0.0 if d2 < 20 else 3.0 * ((d2 / 100.0) ** 1.25))
-                + 3.0 * (d3 / 100.0)
-                + extra
-            )
-            X.append([w_cur, slope, d1 / 100.0, d2 / 100.0, d3 / 100.0])
-            y5.append(steady_w + 0.12 * (w_cur - steady_w) + rng.normal(0, 0.08))
-            y10.append(steady_w + rng.normal(0, 0.08))
+    def push_sample(self, evt: SensorEventContract) -> None:
+        if any("FAULT" in f or "DUPLICATE" in f for f in evt.quality_flags):
+            return
+        self._events.append(evt)
+        self._latest_by_sensor[evt.sensor_id] = evt.values["power_w"]
+        if len(self._events) % 3 == 0:
+            self._history_1hz.append(self.current_total_watts())
 
-#5 seconds past
-        self.model_5s.fit(np.array(X), np.array(y5))
-#10 seconds past 
-        self.model_10s.fit(np.array(X), np.array(y10))
+    def current_total_watts(self) -> float:
+        return sum(self._latest_by_sensor.values())
 
-    def predict_candidate(
-        self, current_total_w: float, recent_slope_w_s: float, d1: int, d2: int, d3: int
-    ) -> tuple[float, float]:
-        feats = np.array([[current_total_w, recent_slope_w_s, d1 / 100.0, d2 / 100.0, d3 / 100.0]])
-        pred_5s = float(max(0.0, self.model_5s.predict(feats)[0]))
-        pred_10s = float(max(0.0, self.model_10s.predict(feats)[0]))
-        return round(pred_5s, 3), round(pred_10s, 3)
-    
+    def recent_events(self, limit: int = 15) -> list[SensorEventContract]:
+        return list(self._events)[-limit:]
+
+    def predict(self, is_fresh: bool) -> tuple[float, float, float, str]:
+        if not is_fresh:
+            cur = self.current_total_watts()
+            return cur, cur, settings.SAFETY_MARGIN_WATTS, "STALE_INPUT"
+
+        vals = list(self._history_1hz)
+        if len(vals) < 12:
+            cur = self.current_total_watts()
+            return cur, cur, settings.SAFETY_MARGIN_WATTS, "INSUFFICIENT_HISTORY"
+
+        X = np.array([[vals[i - 2], vals[i - 1], vals[i]] for i in range(2, len(vals) - 2)])
+        y5 = np.array([vals[i + 1] for i in range(2, len(vals) - 2)])
+        y10 = np.array([vals[i + 2] for i in range(2, len(vals) - 2)])
+
+        self._model_5s.fit(X, y5)
+        self._model_10s.fit(X, y10)
+
+        x_now = np.array([[vals[-3], vals[-2], vals[-1]]])
+        pred_5s = float(self._model_5s.predict(x_now)[0])
+        pred_10s = float(self._model_10s.predict(x_now)[0])
+
+        residuals = np.abs(y5 - self._model_5s.predict(X))
+        margin = max(settings.SAFETY_MARGIN_WATTS, float(np.percentile(residuals, 95)))
+        return pred_5s, pred_10s, margin, "VALID"

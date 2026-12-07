@@ -25,6 +25,42 @@ from app.schemas import ModelInferenceContract, CommandContract
 from app.hal.gao_gateway import GatewayIngestionGuard
 from app.ai.forecaster import PowerForecaster
 from app.ai.optimizer import LoadBalancingStateMachine
+from fastapi import Query
+from app.diagnostics import DiagnosticsBuffer
+import asyncio
+from contextlib import asynccontextmanager
+from fastapi import FastAPI
+
+
+async def _cancel_background_tasks(tasks: list[asyncio.Task]) -> None:
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    background_tasks: list[asyncio.Task] = []
+    # Example:
+    # background_tasks.append(asyncio.create_task(telemetry_ingest_loop()))
+    # background_tasks.append(asyncio.create_task(control_decision_loop()))
+    try:
+        yield
+    finally:
+        await _cancel_background_tasks(background_tasks)
+
+
+# Pass `lifespan=lifespan` when constructing `app = FastAPI(lifespan=lifespan)`
+
+diagnostics_buffer = DiagnosticsBuffer(maxlen=100)
+
+
+@app.get("/api/telemetry/diagnostics")
+async def get_telemetry_diagnostics(limit: int = Query(default=50, ge=1, le=100)):
+    """Returns recent quarantined/rejected frames and sequence anomalies for debugging."""
+    events = diagnostics_buffer.list_events(limit=limit)
+    return {"count": len(events), "events": events}
 
 SESSION_ID = f"sess_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
 EXPECTED_SENSORS = [

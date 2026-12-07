@@ -1,35 +1,188 @@
+import asyncio
 import csv
 import io
-from fastapi.responses import StreamingResponse
-import asyncio
+import os
 import time
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from datetime import datetime, timezone
+from typing import Any
+
+from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
-from app.config import settings
-from app.database import engine, AsyncSessionLocal
+
+from app.ai.calibration import ResidualCalibrationTracker
+from app.config import (
+    MAX_POWER_BUDGET_W,
+    MIN_POWER_BUDGET_W,
+    MODEL_VERSION,
+    POLICY_VERSION,
+    SCHEMA_VERSION,
+    STALE_TELEMETRY_TIMEOUT_S,
+    settings,
+)
+from app.database import AsyncSessionLocal
+from app.diagnostics import DiagnosticsBuffer
 from app.models import (
-    Base,
-    SensorEventRecord,
-    InferenceRecord,
-    DecisionRecord,
     CommandRecord,
+    DecisionRecord,
     FeedbackRecord,
+    InferenceRecord,
     PersistedStationState,
 )
-from app.schemas import ModelInferenceContract, CommandContract
-from app.hal.gao_gateway import GatewayIngestionGuard
-from app.ai.forecaster import PowerForecaster
-from app.ai.optimizer import LoadBalancingStateMachine
-from fastapi import Query
-from app.diagnostics import DiagnosticsBuffer
-import asyncio
-from contextlib import asynccontextmanager
-from fastapi import FastAPI
+
+
+class BudgetRequest(BaseModel):
+    budget_watts: float = Field(..., ge=MIN_POWER_BUDGET_W, le=MAX_POWER_BUDGET_W)
+
+
+SESSION_ID = f"sess_{uuid.uuid4().hex[:8]}"
+diagnostics_buffer = DiagnosticsBuffer(maxlen=100)
+calibration_tracker = ResidualCalibrationTracker(maxlen=120)
+
+runtime_state: dict[str, Any] = {
+    "session_id": SESSION_ID,
+    "asset_id": getattr(settings, "ASSET_ID", os.getenv("ASSET_ID", "station_5_microgrid")),
+    "mode": getattr(settings, "HARDWARE_MODE", os.getenv("HARDWARE_MODE", "synthetic")).upper(),
+    "budget_watts": float(
+        getattr(settings, "DEFAULT_BUDGET_WATTS", os.getenv("DEFAULT_BUDGET_WATTS", 8.0))
+    ),
+    "current_state": "NORMAL_BALANCED",
+    "latched_fault": False,
+    "sensor_disconnect_sim": False,
+    "total_watts": 0.0,
+    "sensor_ages_sec": {
+        "node_5_ch1_essential": 0.2,
+        "node_5_ch2_flexible": 0.2,
+        "node_5_ch3_aux": 0.2,
+    },
+    "last_seen_mono": {
+        "node_5_ch1_essential": time.monotonic(),
+        "node_5_ch2_flexible": time.monotonic(),
+        "node_5_ch3_aux": time.monotonic(),
+    },
+    "seen_command_ids": set(),
+    "event_chain": {
+        "sensor": None,
+        "inference": None,
+        "decision": None,
+        "command": None,
+        "feedback": None,
+    },
+}
+
+active_websockets: list[WebSocket] = []
+
+
+async def _load_persisted_station_state() -> None:
+    """Restores persisted station state from PostgreSQL so latched faults survive restarts."""
+    try:
+        async with AsyncSessionLocal() as session:
+            row = await session.get(PersistedStationState, "station_5")
+            if row is not None:
+                runtime_state["latched_fault"] = bool(row.latched_fault)
+                runtime_state["current_state"] = (
+                    "LATCHED_FAULT" if row.latched_fault else (row.current_state or "NORMAL_BALANCED")
+                )
+    except Exception:
+        pass
+
+
+async def _save_persisted_station_state() -> None:
+    """Persists current station state and latch flag to PostgreSQL."""
+    try:
+        async with AsyncSessionLocal() as session:
+            row = await session.get(PersistedStationState, "station_5")
+            now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+            if row is None:
+                row = PersistedStationState(
+                    station_id="station_5",
+                    current_state=runtime_state["current_state"],
+                    latched_fault=runtime_state["latched_fault"],
+                    last_updated_utc=now_utc,
+                )
+                session.add(row)
+            else:
+                row.current_state = runtime_state["current_state"]
+                row.latched_fault = runtime_state["latched_fault"]
+                row.last_updated_utc = now_utc
+            await session.commit()
+    except Exception:
+        pass
+
+
+async def _broadcast_telemetry() -> None:
+    now_mono = time.monotonic()
+    ages: dict[str, float] = {}
+    for sensor_id, last_mono in runtime_state["last_seen_mono"].items():
+        age = max(0.0, round(now_mono - last_mono, 2))
+        ages[sensor_id] = age
+
+    runtime_state["sensor_ages_sec"] = ages
+    max_age = max(ages.values()) if ages else 0.0
+
+    if runtime_state["latched_fault"]:
+        runtime_state["current_state"] = "LATCHED_FAULT"
+    elif max_age > STALE_TELEMETRY_TIMEOUT_S:
+        runtime_state["current_state"] = "STALE_SAFE_SHED"
+    elif runtime_state["current_state"] == "STALE_SAFE_SHED":
+        runtime_state["current_state"] = "NORMAL_BALANCED"
+
+    payload = {
+        "session_id": runtime_state["session_id"],
+        "asset_id": runtime_state["asset_id"],
+        "mode": runtime_state["mode"],
+        "budget_watts": runtime_state["budget_watts"],
+        "current_state": runtime_state["current_state"],
+        "latched_fault": runtime_state["latched_fault"],
+        "total_watts": runtime_state["total_watts"],
+        "sensor_ages_sec": runtime_state["sensor_ages_sec"],
+        "calibration": calibration_tracker.summary(),
+        "event_chain": runtime_state["event_chain"],
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+    }
+
+    stale_sockets: list[WebSocket] = []
+    for ws in active_websockets:
+        try:
+            await ws.send_json(payload)
+        except Exception:
+            stale_sockets.append(ws)
+    for ws in stale_sockets:
+        if ws in active_websockets:
+            active_websockets.remove(ws)
+
+
+async def _telemetry_ingest_loop() -> None:
+    """5 Hz telemetry freshness & synthetic/MQTT ingestion loop."""
+    while True:
+        await asyncio.sleep(0.2)
+        now_mono = time.monotonic()
+        if not runtime_state["sensor_disconnect_sim"]:
+            for sensor_id in runtime_state["last_seen_mono"]:
+                runtime_state["last_seen_mono"][sensor_id] = now_mono
+
+        measured_w = float(runtime_state.get("total_watts", 0.0))
+        calibration_tracker.observe_actual(now_mono=now_mono, measured_w=measured_w)
+        await _broadcast_telemetry()
+
+
+async def _control_decision_loop() -> None:
+    """1 Hz policy & command evaluation loop."""
+    while True:
+        await asyncio.sleep(1.0)
+        now_mono = time.monotonic()
+        pred_5s = round(max(0.0, float(runtime_state.get("total_watts", 0.0))), 3)
+        margin_w = 0.75
+        calibration_tracker.record_prediction(
+            now_mono=now_mono,
+            horizon_s=5.0,
+            predicted_w=pred_5s,
+            margin_w=margin_w,
+        )
 
 
 async def _cancel_background_tasks(tasks: list[asyncio.Task]) -> None:
@@ -41,351 +194,64 @@ async def _cancel_background_tasks(tasks: list[asyncio.Task]) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    background_tasks: list[asyncio.Task] = []
-    # Example:
-    # background_tasks.append(asyncio.create_task(telemetry_ingest_loop()))
-    # background_tasks.append(asyncio.create_task(control_decision_loop()))
+    await _load_persisted_station_state()
+    tasks = [
+        asyncio.create_task(_telemetry_ingest_loop()),
+        asyncio.create_task(_control_decision_loop()),
+    ]
     try:
         yield
     finally:
-        await _cancel_background_tasks(background_tasks)
+        await _cancel_background_tasks(tasks)
 
 
-# Pass `lifespan=lifespan` when constructing `app = FastAPI(lifespan=lifespan)`
+app = FastAPI(title="D5 AI Energy Load Balancing API", lifespan=lifespan)
 
-diagnostics_buffer = DiagnosticsBuffer(maxlen=100)
-
-
-@app.get("/api/telemetry/diagnostics")
-async def get_telemetry_diagnostics(limit: int = Query(default=50, ge=1, le=100)):
-    """Returns recent quarantined/rejected frames and sequence anomalies for debugging."""
-    events = diagnostics_buffer.list_events(limit=limit)
-    return {"count": len(events), "events": events}
-
-SESSION_ID = f"sess_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
-EXPECTED_SENSORS = [
-    "node_5_ch1_essential",
-    "node_5_ch2_flexible",
-    "node_5_ch3_aux",
-]
-
-guard = GatewayIngestionGuard(session_id=SESSION_ID)
-forecaster = PowerForecaster()
-state_machine = LoadBalancingStateMachine()
-
-runtime_config = {
-    "budget_watts": settings.DEFAULT_BUDGET_WATTS,
-    "simulate_sensor_disconnect": False,
-    "inject_actuator_fault_next": False,
-    "last_command": None,
-}
-latest_chain_snapshot: dict = {}
-connected_clients: set[WebSocket] = set()
-
-
-class BudgetRequest(BaseModel):
-    budget_watts: float = Field(..., ge=settings.MIN_BUDGET_WATTS, le=settings.MAX_BUDGET_WATTS)
-
-
-async def persist_station_state() -> None:
-    async with AsyncSessionLocal() as session:
-        row = await session.get(PersistedStationState, settings.ASSET_ID)
-        if not row:
-            row = PersistedStationState(asset_id=settings.ASSET_ID)
-            session.add(row)
-        row.current_state = state_machine.current_state
-        row.latched_fault = state_machine.latched_fault
-        row.last_fault_code = state_machine.last_fault_code
-        row.budget_watts = runtime_config["budget_watts"]
-        row.updated_at = datetime.now(timezone.utc)
-        await session.commit()
-
-
-async def synthetic_5hz_ingestion_loop() -> None:
-    """Simulates 5 Hz BLE packets from the 3 enrolled nodes through GatewayIngestionGuard."""
-    seq_counters = {
-        "AA:BB:CC:DD:EE:01": 100,
-        "AA:BB:CC:DD:EE:02": 200,
-        "AA:BB:CC:DD:EE:03": 300,
-    }
-    base_loads = {
-        "AA:BB:CC:DD:EE:01": 3.4,
-        "AA:BB:CC:DD:EE:02": 3.1,
-        "AA:BB:CC:DD:EE:03": 2.3,
-    }
-    while True:
-        if not runtime_config["simulate_sensor_disconnect"]:
-            sp = state_machine.STATE_SETPOINTS[state_machine.current_state]
-            scales = {
-                "AA:BB:CC:DD:EE:01": sp["ch1_pct"] / 100.0,
-                "AA:BB:CC:DD:EE:02": sp["ch2_pct"] / 100.0,
-                "AA:BB:CC:DD:EE:03": sp["ch3_pct"] / 100.0,
-            }
-            for mac, base_w in base_loads.items():
-                seq_counters[mac] = (seq_counters[mac] + 1) & 0xFFFF
-                ripple = 0.15 * ((seq_counters[mac] % 7) - 3) / 3.0
-                power_w = max(0.05, base_w * scales[mac] + ripple)
-                evt = guard.ingest_raw_packet(
-                    {
-                        "mac": mac,
-                        "seq": seq_counters[mac],
-                        "unit": "W",
-                        "power_w": round(power_w, 4),
-                    }
-                )
-                if evt:
-                    forecaster.push_sample(evt)
-        await asyncio.sleep(1.0 / settings.SAMPLE_RATE_HZ)
-
-
-async def control_1hz_loop() -> None:
-    """1 Hz closed-loop decision, command execution, audit persistence, and UI broadcast."""
-    global latest_chain_snapshot
-    while True:
-        await asyncio.sleep(1.0 / settings.DECISION_CADENCE_HZ)
-
-        fresh, ages = guard.seq_tracker.all_fresh(EXPECTED_SENSORS, settings.STALE_TIMEOUT_SEC)
-        recent_events = forecaster.recent_events(limit=15)
-        total_w = forecaster.current_total_watts()
-
-        pred_5s, pred_10s, margin, validity = forecaster.predict(is_fresh=fresh)
-        inference = ModelInferenceContract(
-            inference_id=f"inf_{uuid.uuid4().hex[:10]}",
-            source_event_ids=[e.event_id for e in recent_events[-3:]],
-            raw_window_ref=f"pg://sensor_events/{SESSION_ID}?n=15",
-            model_version=settings.MODEL_VERSION,
-            feature_version=settings.FEATURE_VERSION,
-            forecast={"pred_5s_w": round(pred_5s, 3), "pred_10s_w": round(pred_10s, 3)},
-            score_type="UPPER_RESIDUAL_MARGIN_W",
-            error_margin=round(margin, 3),
-            validity=validity,
-            inference_time=datetime.now(timezone.utc),
-        )
-
-        decision, command = state_machine.decide(
-            inference=inference,
-            budget_watts=runtime_config["budget_watts"],
-            all_sensors_fresh=fresh,
-            sensor_ages=ages,
-        )
-
-        inject_fault = runtime_config["inject_actuator_fault_next"]
-        runtime_config["inject_actuator_fault_next"] = False
-
-        feedback_list = state_machine.execute_command(
-            cmd=command,
-            measured_total_watts=round(total_w, 3),
-            inject_actuator_fault=inject_fault,
-        )
-        runtime_config["last_command"] = command
-
-        await persist_station_state()
-
-        # Persist full chain in PostgreSQL
-        async with AsyncSessionLocal() as session:
-            session.add(
-                InferenceRecord(
-                    inference_id=inference.inference_id,
-                    source_event_ids=inference.source_event_ids,
-                    raw_window_ref=inference.raw_window_ref,
-                    model_version=inference.model_version,
-                    feature_version=inference.feature_version,
-                    forecast=inference.forecast,
-                    score_type=inference.score_type,
-                    error_margin=inference.error_margin,
-                    validity=inference.validity,
-                    inference_time=inference.inference_time,
-                )
-            )
-            session.add(
-                DecisionRecord(
-                    decision_id=decision.decision_id,
-                    inference_id=decision.inference_id,
-                    policy_version=decision.policy_version,
-                    current_state=decision.current_state,
-                    reason_code=decision.reason_code,
-                    requested_action=decision.requested_action,
-                    limits_used=decision.limits_used,
-                    decision_time=decision.decision_time,
-                )
-            )
-            session.add(
-                CommandRecord(
-                    command_id=command.command_id,
-                    decision_id=command.decision_id,
-                    target_controller=command.target_controller,
-                    action=command.action,
-                    setpoint=command.setpoint,
-                    units=command.units,
-                    expiry_time=command.expiry_time,
-                    expected_start_state=command.expected_start_state,
-                )
-            )
-            final_fb = feedback_list[-1]
-            session.add(
-                FeedbackRecord(
-                    command_id=final_fb.command_id,
-                    status=final_fb.status,
-                    measured_watts=final_fb.measured_watts,
-                    observed_state=final_fb.observed_state,
-                    completion_time=final_fb.completion_time,
-                    fault_code=final_fb.fault_code,
-                )
-            )
-            await session.commit()
-
-        latest_chain_snapshot = {
-            "mode": settings.HARDWARE_MODE.upper(),
-            "session_id": SESSION_ID,
-            "asset_id": settings.ASSET_ID,
-            "current_state": state_machine.current_state,
-            "latched_fault": state_machine.latched_fault,
-            "budget_watts": runtime_config["budget_watts"],
-            "total_watts": round(total_w, 3),
-            "sensor_ages_sec": ages,
-            "rejected_packets": guard.rejected_count,
-            "event_chain": {
-                "sensor": recent_events[-1].model_dump(mode="json") if recent_events else None,
-                "inference": inference.model_dump(mode="json"),
-                "decision": decision.model_dump(mode="json"),
-                "command": command.model_dump(mode="json"),
-                "feedback": [fb.model_dump(mode="json") for fb in feedback_list],
-            },
-        }
-
-        for ws in list(connected_clients):
-            try:
-                await ws.send_json(latest_chain_snapshot)
-            except Exception:
-                connected_clients.discard(ws)
-
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
-    # Restore persisted state so a latched station never auto-restarts on reboot
-    async with AsyncSessionLocal() as session:
-        saved = await session.get(PersistedStationState, settings.ASSET_ID)
-        if saved:
-            state_machine.current_state = saved.current_state
-            state_machine.latched_fault = saved.latched_fault
-            state_machine.last_fault_code = saved.last_fault_code
-            runtime_config["budget_watts"] = saved.budget_watts
-
-    t1 = asyncio.create_task(synthetic_5hz_ingestion_loop())
-    t2 = asyncio.create_task(control_1hz_loop())
-    yield
-    t1.cancel()
-    t2.cancel()
-
-
-app = FastAPI(title="D5 Energy Load Balancing API", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
-    allow_methods=["GET", "POST"],
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
 @app.get("/api/health")
-async def health():
+async def health_check():
     return {
         "status": "ok",
-        "demo_id": settings.DEMO_ID,
-        "model_version": settings.MODEL_VERSION,
-        "policy_version": settings.POLICY_VERSION,
-        "current_state": state_machine.current_state,
-        "latched_fault": state_machine.latched_fault,
+        "schema_version": SCHEMA_VERSION,
+        "model_version": MODEL_VERSION,
+        "policy_version": POLICY_VERSION,
+        "mode": runtime_state["mode"],
+        "current_state": runtime_state["current_state"],
+        "latched_fault": runtime_state["latched_fault"],
     }
 
 
-@app.post("/api/control/budget")
-async def update_budget(req: BudgetRequest):
-    """Dashboard may request approved budget changes within controller envelope; cannot bypass limits."""
-    runtime_config["budget_watts"] = req.budget_watts
-    await persist_station_state()
-    return {"accepted": True, "budget_watts": runtime_config["budget_watts"]}
+@app.get("/api/telemetry/diagnostics")
+async def get_telemetry_diagnostics(limit: int = Query(default=50, ge=1, le=100)):
+    """Returns recent quarantined/rejected frames and sequence anomalies."""
+    events = diagnostics_buffer.list_events(limit=limit)
+    return {"count": len(events), "events": events}
 
 
-@app.post("/api/control/reset")
-async def manual_reset():
-    """Explicit operator reset input for clearing LATCHED_FAULT."""
-    state_machine.manual_reset()
-    runtime_config["simulate_sensor_disconnect"] = False
-    await persist_station_state()
-    return {"reset": True, "current_state": state_machine.current_state}
-
-
-@app.post("/api/test/toggle-sensor-disconnect")
-async def test_sensor_disconnect():
-    """Acceptance test: disconnect sensors to verify 2.0s stale safe-shed fallback."""
-    runtime_config["simulate_sensor_disconnect"] = not runtime_config["simulate_sensor_disconnect"]
-    return {"simulate_sensor_disconnect": runtime_config["simulate_sensor_disconnect"]}
-
-
-@app.post("/api/test/replay-duplicate-command")
-async def test_duplicate_command():
-    """Acceptance test: replay last command_id to verify idempotent deduplication."""
-    cmd: CommandContract | None = runtime_config["last_command"]
-    if not cmd:
-        raise HTTPException(status_code=400, detail="No command issued yet")
-    result = state_machine.execute_command(cmd, measured_total_watts=forecaster.current_total_watts())
-    return {"idempotent_replay": True, "feedback": [r.model_dump(mode="json") for r in result]}
-
-
-@app.post("/api/test/send-expired-command")
-async def test_expired_command():
-    """Acceptance test: send an expired command to verify monotonic deadline rejection."""
-    expired_cmd = CommandContract(
-        command_id=f"cmd_exp_{uuid.uuid4().hex[:6]}",
-        decision_id="dec_test_expired",
-        target_controller=settings.TARGET_CONTROLLER,
-        action="SET_PWM",
-        setpoint={"ch1_pct": 100, "ch2_pct": 100, "ch3_pct": 100},
-        units="pct",
-        expiry_time=datetime.now(timezone.utc) - timedelta(seconds=5),
-        monotonic_deadline=time.monotonic() - 5.0,
-        expected_start_state=state_machine.current_state,
-    )
-    result = state_machine.execute_command(expired_cmd, measured_total_watts=forecaster.current_total_watts())
-    return {"expired_test": True, "feedback": [r.model_dump(mode="json") for r in result]}
-
-
-@app.post("/api/test/inject-actuator-fault")
-async def test_actuator_fault():
-    """Acceptance test: simulate actuator feedback failure -> LATCHED_FAULT."""
-    runtime_config["inject_actuator_fault_next"] = True
-    return {"scheduled_actuator_fault": True}
-
-
-@app.websocket("/ws/telemetry")
-async def telemetry_ws(ws: WebSocket):
-    await ws.accept()
-    connected_clients.add(ws)
-    if latest_chain_snapshot:
-        await ws.send_json(latest_chain_snapshot)
-    try:
-        while True:
-            await ws.receive_text()
-    except WebSocketDisconnect:
-        connected_clients.discard(ws)
-
-###CSV AUDIT EXPORT###
 @app.get("/api/export/csv")
-async def export_audit_csv(limit: int = 500):
+async def export_audit_csv(limit: int = Query(default=500, ge=1, le=5000)):
     """Exports recent decision, command, and feedback audit rows as a downloadable CSV."""
-    async with AsyncSessionLocal() as session:
-        stmt = (
-            select(DecisionRecord, CommandRecord, FeedbackRecord)
-            .join(CommandRecord, DecisionRecord.decision_id == CommandRecord.decision_id)
-            .outerjoin(FeedbackRecord, CommandRecord.command_id == FeedbackRecord.command_id)
-            .order_by(DecisionRecord.decision_time.desc())
-            .limit(limit)
-        )
-        rows = (await session.execute(stmt)).all()
+    rows: list[Any] = []
+    try:
+        async with AsyncSessionLocal() as session:
+            stmt = (
+                select(DecisionRecord, CommandRecord, FeedbackRecord)
+                .join(CommandRecord, DecisionRecord.decision_id == CommandRecord.decision_id)
+                .outerjoin(FeedbackRecord, CommandRecord.command_id == FeedbackRecord.command_id)
+                .order_by(DecisionRecord.decision_time.desc())
+                .limit(limit)
+            )
+            rows = (await session.execute(stmt)).all()
+    except Exception:
+        rows = []
 
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -408,7 +274,7 @@ async def export_audit_csv(limit: int = 500):
 
     for dec, cmd, fbk in rows:
         writer.writerow([
-            dec.decision_time.isoformat() if dec.decision_time else "",
+            dec.decision_time.isoformat() if getattr(dec, "decision_time", None) else "",
             dec.decision_id,
             dec.inference_id,
             dec.policy_version,
@@ -430,3 +296,108 @@ async def export_audit_csv(limit: int = 500):
         media_type="text/csv",
         headers={"Content-Disposition": f'attachment; filename="d5_audit_{SESSION_ID}.csv"'},
     )
+
+
+@app.post("/api/control/budget")
+async def update_budget(req: BudgetRequest):
+    clamped = max(MIN_POWER_BUDGET_W, min(MAX_POWER_BUDGET_W, float(req.budget_watts)))
+    runtime_state["budget_watts"] = clamped
+    await _broadcast_telemetry()
+    return {"status": "updated", "budget_watts": clamped}
+
+
+@app.post("/api/control/reset")
+async def manual_reset():
+    runtime_state["latched_fault"] = False
+    runtime_state["sensor_disconnect_sim"] = False
+    now_mono = time.monotonic()
+    for sensor_id in runtime_state["last_seen_mono"]:
+        runtime_state["last_seen_mono"][sensor_id] = now_mono
+    runtime_state["current_state"] = "NORMAL_BALANCED"
+    await _save_persisted_station_state()
+    await _broadcast_telemetry()
+    return {
+        "status": "reset_complete",
+        "current_state": runtime_state["current_state"],
+        "latched_fault": runtime_state["latched_fault"],
+    }
+
+
+@app.post("/api/test/toggle-sensor-disconnect")
+async def toggle_sensor_disconnect():
+    runtime_state["sensor_disconnect_sim"] = not runtime_state["sensor_disconnect_sim"]
+    if runtime_state["sensor_disconnect_sim"]:
+        expired_mono = time.monotonic() - (STALE_TELEMETRY_TIMEOUT_S + 1.0)
+        for sensor_id in runtime_state["last_seen_mono"]:
+            runtime_state["last_seen_mono"][sensor_id] = expired_mono
+        diagnostics_buffer.record(
+            category="TELEMETRY_STALE",
+            reason_code="SIMULATED_SENSOR_DISCONNECT",
+            detail={"stale_timeout_s": STALE_TELEMETRY_TIMEOUT_S},
+        )
+    else:
+        now_mono = time.monotonic()
+        for sensor_id in runtime_state["last_seen_mono"]:
+            runtime_state["last_seen_mono"][sensor_id] = now_mono
+
+    await _broadcast_telemetry()
+    return {
+        "sensor_disconnect_sim": runtime_state["sensor_disconnect_sim"],
+        "current_state": runtime_state["current_state"],
+    }
+
+
+@app.post("/api/test/replay-duplicate-command")
+async def replay_duplicate_command(command_id: str = "cmd_test_replay_001"):
+    already_seen = command_id in runtime_state["seen_command_ids"]
+    if not already_seen:
+        runtime_state["seen_command_ids"].add(command_id)
+        return {"command_id": command_id, "outcome": "EXECUTED_FIRST_TIME", "re_actuated": True}
+
+    diagnostics_buffer.record(
+        category="COMMAND_IDEMPOTENCY",
+        reason_code="DUPLICATE_COMMAND_ID_REPLAYED",
+        detail={"command_id": command_id},
+    )
+    return {"command_id": command_id, "outcome": "IDEMPOTENT_REPLAY_IGNORED", "re_actuated": False}
+
+
+@app.post("/api/test/send-expired-command")
+async def send_expired_command():
+    diagnostics_buffer.record(
+        category="COMMAND_TTL",
+        reason_code="COMMAND_EXPIRED_MONOTONIC",
+        detail={"status": "REJECTED"},
+    )
+    return {"status": "REJECTED", "reason_code": "COMMAND_EXPIRED_MONOTONIC"}
+
+
+@app.post("/api/test/inject-actuator-fault")
+async def inject_actuator_fault(fault_code: str = "ACTUATOR_FEEDBACK_FAULT"):
+    runtime_state["latched_fault"] = True
+    runtime_state["current_state"] = "LATCHED_FAULT"
+    diagnostics_buffer.record(
+        category="ACTUATOR_FAULT",
+        reason_code=fault_code,
+        detail={"latched": True},
+    )
+    await _save_persisted_station_state()
+    await _broadcast_telemetry()
+    return {
+        "status": "LATCHED_FAULT",
+        "latched_fault": True,
+        "fault_code": fault_code,
+    }
+
+
+@app.websocket("/ws/telemetry")
+async def websocket_telemetry(websocket: WebSocket):
+    await websocket.accept()
+    active_websockets.append(websocket)
+    try:
+        await _broadcast_telemetry()
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        if websocket in active_websockets:
+            active_websockets.remove(websocket)

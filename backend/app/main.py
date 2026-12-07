@@ -16,8 +16,6 @@ from sqlalchemy import select
 
 from app.ai.calibration import ResidualCalibrationTracker
 from app.config import (
-    MAX_POWER_BUDGET_W,
-    MIN_POWER_BUDGET_W,
     MODEL_VERSION,
     POLICY_VERSION,
     SCHEMA_VERSION,

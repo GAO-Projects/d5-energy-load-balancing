@@ -1,0 +1,40 @@
+from app.config import (
+    BLE_ALLOWLIST_MAP,
+    COMMAND_TTL_S,
+    MAX_POWER_BUDGET_W,
+    MIN_POWER_BUDGET_W,
+    STALE_TELEMETRY_TIMEOUT_S,
+)
+from app.hal.gao_gateway import SequenceTracker
+
+
+def test_sequence_tracker_detects_ok_duplicate_loss_and_wraparound():
+    tracker = SequenceTracker(max_seq=65535)
+
+    assert tracker.evaluate(0) == "OK"
+    assert tracker.evaluate(1) == "OK"
+    assert tracker.evaluate(1) == "DUPLICATE_SEQ"
+    assert tracker.evaluate(4) == "SEQ_LOSS"
+
+    # 16-bit counter rollover from 65535 back to 0
+    tracker.last_seq = 65535
+    assert tracker.evaluate(0) == "OK"
+
+
+def test_sequence_tracker_detects_out_of_order():
+    tracker = SequenceTracker(max_seq=65535)
+
+    assert tracker.evaluate(25) == "OK"
+    assert tracker.evaluate(22) == "OUT_OF_ORDER_SEQ"
+
+
+def test_ble_allowlist_and_safety_bounds():
+    assert BLE_ALLOWLIST_MAP["AA:BB:CC:DD:EE:01"] == "node_5_ch1_essential"
+    assert BLE_ALLOWLIST_MAP["AA:BB:CC:DD:EE:02"] == "node_5_ch2_flexible"
+    assert BLE_ALLOWLIST_MAP["AA:BB:CC:DD:EE:03"] == "node_5_ch3_aux"
+    assert "00:11:22:33:44:55" not in BLE_ALLOWLIST_MAP
+
+    assert MIN_POWER_BUDGET_W == 2.0
+    assert MAX_POWER_BUDGET_W == 15.0
+    assert STALE_TELEMETRY_TIMEOUT_S == 2.0
+    assert COMMAND_TTL_S > 0.0

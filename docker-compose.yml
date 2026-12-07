@@ -23,7 +23,12 @@ services:
       - "1883:1883"
       - "61613:61613"
     volumes:
-      - ./mosquitto/config/mosquitto.conf:/mosquitto/config/mosquitto.conf
+      - ./mosquitto/config/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_pub -h localhost -p 1883 -t healthcheck/ping -m ok || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
 
   backend:
     build: ./backend
@@ -32,7 +37,7 @@ services:
       postgres:
         condition: service_healthy
       mosquitto:
-        condition: service_started
+        condition: service_healthy
     environment:
       DATABASE_URL: postgresql+asyncpg://d5_user:d5_password@postgres:5432/d5_energy_db
       MQTT_BROKER_HOST: mosquitto
@@ -50,6 +55,7 @@ services:
       ALLOWED_SENSOR_MACS: "AA:BB:CC:DD:EE:01=node_5_ch1_essential,AA:BB:CC:DD:EE:02=node_5_ch2_flexible,AA:BB:CC:DD:EE:03=node_5_ch3_aux"
     ports:
       - "8000:8000"
+    stop_grace_period: 15s
 
   frontend:
     build: ./frontend

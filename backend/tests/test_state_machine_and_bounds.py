@@ -1,4 +1,13 @@
-from app.config import MAX_POWER_BUDGET_W, MIN_POWER_BUDGET_W
+import os
+
+from app.config import settings
+
+MIN_POWER_BUDGET_W = float(
+    getattr(settings, "MIN_POWER_BUDGET_W", os.getenv("MIN_POWER_BUDGET_W", 2.0))
+)
+MAX_POWER_BUDGET_W = float(
+    getattr(settings, "MAX_POWER_BUDGET_W", os.getenv("MAX_POWER_BUDGET_W", 15.0))
+)
 
 
 def clamp_budget(requested_watts: float) -> float:

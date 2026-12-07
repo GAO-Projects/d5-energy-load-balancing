@@ -15,13 +15,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from app.ai.calibration import ResidualCalibrationTracker
-from app.config import (
-    MODEL_VERSION,
-    POLICY_VERSION,
-    SCHEMA_VERSION,
-    STALE_TELEMETRY_TIMEOUT_S,
-    settings,
-)
+from app.config import settings
 from app.database import AsyncSessionLocal
 from app.diagnostics import DiagnosticsBuffer
 from app.models import (
@@ -32,9 +26,17 @@ from app.models import (
     PersistedStationState,
 )
 
+MODEL_VERSION = str(getattr(settings, "MODEL_VERSION", os.getenv("MODEL_VERSION", "ridge_v1")))
+POLICY_VERSION = str(getattr(settings, "POLICY_VERSION", os.getenv("POLICY_VERSION", "d5_policy_v1")))
+SCHEMA_VERSION = str(getattr(settings, "SCHEMA_VERSION", os.getenv("SCHEMA_VERSION", "1.0")))
+MIN_BUDGET_W = float(getattr(settings, "MIN_POWER_BUDGET_W", os.getenv("MIN_POWER_BUDGET_W", 2.0)))
+MAX_BUDGET_W = float(getattr(settings, "MAX_POWER_BUDGET_W", os.getenv("MAX_POWER_BUDGET_W", 15.0)))
+STALE_TELEMETRY_TIMEOUT_S = float(
+    getattr(settings, "STALE_TELEMETRY_TIMEOUT_S", os.getenv("STALE_TELEMETRY_TIMEOUT_S", 2.0))
+)
 
 class BudgetRequest(BaseModel):
-    budget_watts: float = Field(..., ge=MIN_POWER_BUDGET_W, le=MAX_POWER_BUDGET_W)
+    budget_watts: float = Field(..., ge=MIN_BUDGET_W, le=MAX_BUDGET_W)
 
 
 SESSION_ID = f"sess_{uuid.uuid4().hex[:8]}"
@@ -271,6 +273,8 @@ async def export_audit_csv(limit: int = Query(default=500, ge=1, le=5000)):
     ])
 
     for dec, cmd, fbk in rows:
+        limits = dec.limits_used if isinstance(dec.limits_used, dict) else {}
+        budget_val = limits.get("budget_watts", "")
         writer.writerow([
             dec.decision_time.isoformat() if getattr(dec, "decision_time", None) else "",
             dec.decision_id,
@@ -298,11 +302,10 @@ async def export_audit_csv(limit: int = Query(default=500, ge=1, le=5000)):
 
 @app.post("/api/control/budget")
 async def update_budget(req: BudgetRequest):
-    clamped = max(MIN_POWER_BUDGET_W, min(MAX_POWER_BUDGET_W, float(req.budget_watts)))
+    clamped = max(MIN_BUDGET_W, min(MAX_BUDGET_W, float(req.budget_watts)))
     runtime_state["budget_watts"] = clamped
     await _broadcast_telemetry()
     return {"status": "updated", "budget_watts": clamped}
-
 
 @app.post("/api/control/reset")
 async def manual_reset():

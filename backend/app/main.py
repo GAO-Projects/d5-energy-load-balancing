@@ -136,7 +136,7 @@ def _evaluate_control_step(now_mono: float) -> dict[str, Any]:
     measured_total = round(c1 + c2 + c3, 3)
     runtime_state["total_watts"] = measured_total
 
-    forecaster.update(now_mono=now_mono, ch1_w=c1, ch2_w=c2, ch3_w=c3)
+    forecaster.update(timestamp_mono=now_mono, ch1_w=c1, ch2_w=c2, ch3_w=c3)
     cal_summary = calibration_tracker.summary()
     bias_w = float(cal_summary.get("mean_residual_w", 0.0)) if isinstance(cal_summary, dict) else 0.0
     fc = forecaster.predict(calibration_bias_w=bias_w)
@@ -174,31 +174,31 @@ def _evaluate_control_step(now_mono: float) -> dict[str, Any]:
     runtime_state["setpoints"] = decision.setpoints
     runtime_state["channels"] = [
         {
-            "channel_id": ch.channel_id,
+            "channel_id": decision.ch1.channel_id,
             "label": "Ch 1 Essential Fan (P1)",
-            "priority": ch.priority,
-            "requested_w": ch.requested_w,
-            "allocated_w": ch.allocated_w,
-            "duty_pct": ch.duty_pct,
-            "status": ch.status,
+            "priority": decision.ch1.priority,
+            "requested_w": decision.ch1.requested_w,
+            "allocated_w": decision.ch1.allocated_w,
+            "duty_pct": decision.ch1.duty_pct,
+            "status": decision.ch1.status,
         },
         {
-            "channel_id": ch.channel_id,
+            "channel_id": decision.ch2.channel_id,
             "label": "Ch 2 Flexible Fan (P2, >=25%)",
-            "priority": ch.priority,
-            "requested_w": ch.requested_w,
-            "allocated_w": ch.allocated_w,
-            "duty_pct": ch.duty_pct,
-            "status": ch.status,
+            "priority": decision.ch2.priority,
+            "requested_w": decision.ch2.requested_w,
+            "allocated_w": decision.ch2.allocated_w,
+            "duty_pct": decision.ch2.duty_pct,
+            "status": decision.ch2.status,
         },
         {
-            "channel_id": ch.channel_id,
+            "channel_id": decision.ch3.channel_id,
             "label": "Ch 3 LED Strip (P3, Shed First)",
-            "priority": ch.priority,
-            "requested_w": ch.requested_w,
-            "allocated_w": ch.allocated_w,
-            "duty_pct": ch.duty_pct,
-            "status": ch.status,
+            "priority": decision.ch3.priority,
+            "requested_w": decision.ch3.requested_w,
+            "allocated_w": decision.ch3.allocated_w,
+            "duty_pct": decision.ch3.duty_pct,
+            "status": decision.ch3.status,
         },
     ]
     runtime_state["forecast"] = {

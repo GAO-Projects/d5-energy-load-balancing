@@ -1,327 +1,406 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
-import {
-  ResponsiveContainer,
-  LineChart,
-  Line,
-  XAxis,
-  YAxis,
-  Tooltip,
-  CartesianGrid,
-  ReferenceLine,
-  Legend,
-} from "recharts";
+import React, { useEffect, useMemo, useState } from "react";
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
-const WS_URL = process.env.NEXT_PUBLIC_WS_URL || "ws://localhost:8000/ws/telemetry";
-
-interface TrendPoint {
-  time: string;
-  measured_w: number;
-  forecast_5s_w: number;
-  budget_w: number;
+interface ChannelStatus {
+  channel_id: string;
+  label: string;
+  priority: number;
+  requested_w: number;
+  allocated_w: number;
+  duty_pct: number;
+  status: string;
 }
 
-export default function D5Dashboard() {
-  const [data, setData] = useState<any>(null);
-  const [budget, setBudget] = useState<number>(8.0);
-  const [trend, setTrend] = useState<TrendPoint[]>([]);
-  const [testLog, setTestLog] = useState<string>("Ready for acceptance verification.");
+interface ForecastSummary {
+  predicted_total_w: number;
+  predicted_ch1_w: number;
+  predicted_ch2_w: number;
+  predicted_ch3_w: number;
+  horizon_s: number;
+  margin_w: number;
+}
+
+interface TelemetryPayload {
+  session_id?: string;
+  asset_id?: string;
+  mode?: string;
+  budget_watts: number;
+  current_state: string;
+  reason_code?: string;
+  latched_fault: boolean;
+  total_watts: number;
+  allocated_watts?: number;
+  shed_watts?: number;
+  channels?: ChannelStatus[];
+  forecast?: ForecastSummary;
+  sensor_ages_sec?: Record<string, number>;
+  calibration?: Record<string, unknown>;
+  event_chain?: Record<string, string | null>;
+  timestamp_utc?: string;
+}
+
+interface DiagnosticEvent {
+  timestamp_utc: string;
+  category: string;
+  reason_code: string;
+  detail: Record<string, unknown>;
+}
+
+const API_BASE =
+  process.env.NEXT_PUBLIC_API_BASE_URL?.trim() || "http://localhost:8000";
+
+function toWsUrl(apiBase: string): string {
+  const normalized = apiBase.replace(/\/+$/, "");
+  if (normalized.startsWith("https://")) {
+    return `${normalized.replace(/^https:\/\//, "wss://")}/ws/telemetry`;
+  }
+  return `${normalized.replace(/^http:\/\//, "ws://")}/ws/telemetry`;
+}
+
+export default function DashboardPage() {
+  const [telemetry, setTelemetry] = useState<TelemetryPayload | null>(null);
+  const [diagnostics, setDiagnostics] = useState<DiagnosticEvent[]>([]);
+  const [budgetInput, setBudgetInput] = useState<string>("8.0");
+  const [wsConnected, setWsConnected] = useState<boolean>(false);
+  const [statusBanner, setStatusBanner] = useState<string>("");
+
+  const wsUrl = useMemo(() => toWsUrl(API_BASE), []);
+
+  async function fetchDiagnostics() {
+    try {
+      const res = await fetch(`${API_BASE}/api/telemetry/diagnostics?limit=25`);
+      if (res.ok) {
+        const data = await res.json();
+        setDiagnostics(Array.isArray(data.events) ? data.events : []);
+      }
+    } catch {
+      // Ignore transient network errors when backend is starting up
+    }
+  }
+
+  async function fetchLatest() {
+    try {
+      const res = await fetch(`${API_BASE}/api/telemetry/latest`);
+      if (res.ok) {
+        const data: TelemetryPayload = await res.json();
+        setTelemetry(data);
+        setBudgetInput(String(data.budget_watts ?? 8.0));
+      }
+    } catch {
+      // Ignore transient startup errors
+    }
+  }
 
   useEffect(() => {
-    const ws = new WebSocket(WS_URL);
-    ws.onmessage = (event) => {
-      const parsed = JSON.parse(event.data);
-      setData(parsed);
+    fetchLatest();
+    fetchDiagnostics();
 
-      const nowLabel = new Date().toLocaleTimeString([], {
-        hour12: false,
-        minute: "2-digit",
-        second: "2-digit",
-      });
-      const measured = Number(parsed?.total_watts ?? 0);
-      const forecast5s = Number(parsed?.event_chain?.inference?.forecast?.pred_5s_w ?? measured);
-      const cap = Number(parsed?.budget_watts ?? 8.0);
+    let socket: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let closed = false;
 
-      setTrend((prev) => [
-        ...prev.slice(-39),
-        {
-          time: nowLabel,
-          measured_w: measured,
-          forecast_5s_w: forecast5s,
-          budget_w: cap,
-        },
-      ]);
+    const connect = () => {
+      if (closed) return;
+      socket = new WebSocket(wsUrl);
+      socket.onopen = () => setWsConnected(true);
+      socket.onclose = () => {
+        setWsConnected(false);
+        if (!closed) {
+          reconnectTimer = setTimeout(connect, 2000);
+        }
+      };
+      socket.onerror = () => setWsConnected(false);
+      socket.onmessage = (event) => {
+        try {
+          const parsed: TelemetryPayload = JSON.parse(event.data);
+          setTelemetry(parsed);
+        } catch {
+          // Ignore malformed frame
+        }
+      };
     };
-    return () => ws.close();
-  }, []);
 
-  const ages = data?.sensor_ages_sec ? Object.values(data.sensor_ages_sec as Record<string, number>) : [];
-  const maxAge = ages.length > 0 ? Math.max(...ages) : 0;
-  const isStale = Boolean(data?.current_state === "STALE_SAFE_SHED" || maxAge > 2.0);
-  const isLatched = Boolean(data?.latched_fault);
+    connect();
+    const diagInterval = setInterval(fetchDiagnostics, 3000);
 
-  const updateBudget = async (val: number) => {
-    setBudget(val);
-    await fetch(`${API_URL}/api/control/budget`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ budget_watts: val }),
-    });
-  };
+    return () => {
+      closed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      clearInterval(diagInterval);
+      if (socket) socket.close();
+    };
+  }, [wsUrl]);
 
-  const runAction = async (endpoint: string, label: string) => {
-    const res = await fetch(`${API_URL}${endpoint}`, { method: "POST" });
-    const json = await res.json();
-    setTestLog(`${label}: ${JSON.stringify(json)}`);
-  };
+  async function handleBudgetUpdate(e: React.FormEvent) {
+    e.preventDefault();
+    const parsed = Number(budgetInput);
+    if (Number.isNaN(parsed)) return;
+    try {
+      const res = await fetch(`${API_BASE}/api/control/budget`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ budget_watts: parsed }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setStatusBanner(`Budget rejected: ${JSON.stringify(data)}`);
+      } else {
+        setStatusBanner(`Budget updated to ${data.budget_watts} W`);
+        await fetchLatest();
+      }
+    } catch (err) {
+      setStatusBanner(`Failed to update budget: ${String(err)}`);
+    }
+  }
 
-  const chain = data?.event_chain || {};
+  async function triggerAction(path: string, label: string) {
+    try {
+      const res = await fetch(`${API_BASE}${path}`, { method: "POST" });
+      const data = await res.json();
+      setStatusBanner(`${label}: ${JSON.stringify(data)}`);
+      await Promise.all([fetchLatest(), fetchDiagnostics()]);
+    } catch (err) {
+      setStatusBanner(`${label} error: ${String(err)}`);
+    }
+  }
+
+  const stateBadgeClass = useMemo(() => {
+    const st = telemetry?.current_state ?? "NORMAL_BALANCED";
+    if (st === "LATCHED_FAULT") return "bg-red-100 text-red-800 border-red-300";
+    if (st === "STALE_SAFE_SHED" || st === "SHED_AUX_LED")
+      return "bg-amber-100 text-amber-800 border-amber-300";
+    return "bg-emerald-100 text-emerald-800 border-emerald-300";
+  }, [telemetry?.current_state]);
 
   return (
-    <main className="min-h-screen bg-slate-950 text-slate-100 p-6 space-y-6">
-      {/* Top-Level Stale / Fault Banner */}
-      {(isStale || isLatched) && (
-        <div className="rounded-xl border border-red-500/60 bg-red-950/70 px-4 py-3 text-sm font-semibold text-red-200 flex items-center justify-between">
-          <span>
-            DATA NOT READY —{" "}
-            {isLatched
-              ? `LATCHED FAULT ACTIVE (${data?.current_state}). Manual operator reset required.`
-              : `Stale telemetry detected (max sensor age ${maxAge.toFixed(2)}s > 2.0s). Station in STALE_SAFE_SHED.`}
-          </span>
-          <button
-            onClick={() => runAction("/api/control/reset", "Manual Station Reset")}
-            className="ml-4 px-3 py-1 rounded bg-red-600 hover:bg-red-500 text-white text-xs font-semibold shrink-0"
-          >
-            Reset Station
-          </button>
-        </div>
-      )}
+    <main className="min-h-screen bg-slate-50 text-slate-900 p-6">
+      <div className="max-w-6xl mx-auto space-y-6">
+        <header className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4">
+          <div>
+            <h1 className="text-2xl font-bold tracking-tight">
+              D5: Energy Load Balancing Control Console
+            </h1>
+            <p className="text-sm text-slate-600">
+              Station: {telemetry?.asset_id ?? "station_5_microgrid"} • Mode:{" "}
+              {telemetry?.mode ?? "SYNTHETIC"} • Session:{" "}
+              {telemetry?.session_id ?? "pending"}
+            </p>
+          </div>
+          <div className="flex items-center gap-3">
+            <span
+              className={`px-3 py-1 rounded-full text-xs font-semibold border ${stateBadgeClass}`}
+            >
+              {telemetry?.current_state ?? "NORMAL_BALANCED"}
+            </span>
+            <span className="px-3 py-1 rounded-full text-xs font-medium bg-slate-200 text-slate-800">
+              WS: {wsConnected ? "LIVE" : "RECONNECTING"}
+            </span>
+            <a
+              href={`${API_BASE}/api/export/csv`}
+              className="px-3 py-1.5 rounded bg-slate-800 text-white text-xs font-medium hover:bg-slate-700"
+            >
+              Export Audit CSV
+            </a>
+          </div>
+        </header>
 
-      {/* Header & Visibly Labeled Mode Badge */}
-      <header className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">
-            D5: AI Decision for Energy Load Balancing
-          </h1>
-          <p className="text-sm text-slate-400">
-            Asset: <span className="font-mono text-slate-200">{data?.asset_id || "station_5_microgrid"}</span> | Session:{" "}
-            <span className="font-mono text-slate-200">{data?.session_id || "connecting..."}</span>
-          </p>
-        </div>
+        {statusBanner && (
+          <div className="rounded border border-slate-300 bg-white px-4 py-2 text-xs text-slate-700">
+            {statusBanner}
+          </div>
+        )}
 
-        <div className="flex flex-wrap items-center gap-3">
-          <a
-            href={`${API_URL}/api/export/csv`}
-            className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700"
-          >
-            Export Audit CSV
-          </a>
-          <span className="px-3 py-1 rounded-full text-xs font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/40">
-            INPUT MODE: {data?.mode || "SYNTHETIC"}
-          </span>
-          <span
-            className={`px-3 py-1 rounded-full text-xs font-semibold border ${
-              isLatched || isStale
-                ? "bg-red-500/20 text-red-300 border-red-500/40"
-                : "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
-            }`}
-          >
-            STATE: {data?.current_state || "LOADING"}
-          </span>
-        </div>
-      </header>
+        {/* Top KPIs */}
+        <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="rounded-lg border border-slate-200 bg-white p-4">
+            <div className="text-xs text-slate-500">Power Budget</div>
+            <div className="text-2xl font-bold mt-1">
+              {(telemetry?.budget_watts ?? 8.0).toFixed(2)} W
+            </div>
+            <div className="text-xs text-slate-500 mt-1">
+              Reason: {telemetry?.reason_code ?? "WITHIN_BUDGET_OPTIMAL"}
+            </div>
+          </div>
 
-      {/* Top KPI Cards */}
-      <section className="grid grid-cols-1 md:grid-cols-4 gap-4">
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
-          <p className="text-xs text-slate-400 uppercase">Measured Total Load</p>
-          <p className="text-3xl font-bold mt-1">{data?.total_watts?.toFixed(2) ?? "--"} W</p>
-          <p className="text-xs text-slate-400 mt-1">Budget Cap: {data?.budget_watts?.toFixed(1) ?? budget} W</p>
-        </div>
+          <div className="rounded-lg border border-slate-200 bg-white p-4">
+            <div className="text-xs text-slate-500">Measured / Allocated</div>
+            <div className="text-2xl font-bold mt-1">
+              {(telemetry?.total_watts ?? 0).toFixed(2)} W{" "}
+              <span className="text-sm font-normal text-slate-500">
+                / {(telemetry?.allocated_watts ?? 0).toFixed(2)} W
+              </span>
+            </div>
+            <div className="text-xs text-slate-500 mt-1">
+              Shed: {(telemetry?.shed_watts ?? 0).toFixed(2)} W
+            </div>
+          </div>
 
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
-          <p className="text-xs text-slate-400 uppercase">5s / 10s Forecast + Margin</p>
-          <p className="text-xl font-bold mt-1">
-            {chain.inference?.forecast?.pred_5s_w ?? "--"}W / {chain.inference?.forecast?.pred_10s_w ?? "--"}W
-          </p>
-          <p className="text-xs text-slate-400 mt-1">
-            Margin: +{chain.inference?.error_margin ?? "--"} W ({chain.inference?.validity ?? "--"})
-          </p>
-        </div>
+          <div className="rounded-lg border border-slate-200 bg-white p-4">
+            <div className="text-xs text-slate-500">
+              Forecast ({telemetry?.forecast?.horizon_s ?? 5.0}s)
+            </div>
+            <div className="text-2xl font-bold mt-1">
+              {(telemetry?.forecast?.predicted_total_w ?? 0).toFixed(2)} W
+            </div>
+            <div className="text-xs text-slate-500 mt-1">
+              Margin: ±{(telemetry?.forecast?.margin_w ?? 0.75).toFixed(2)} W
+            </div>
+          </div>
 
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
-          <p className="text-xs text-slate-400 uppercase">Versions Loaded</p>
-          <p className="text-xs font-mono mt-2 text-cyan-300">{chain.inference?.model_version || "d5_ridge_v1.2.0"}</p>
-          <p className="text-xs font-mono mt-1 text-indigo-300">{chain.decision?.policy_version || "d5_policy_v1.1.0"}</p>
-        </div>
+          <div className="rounded-lg border border-slate-200 bg-white p-4">
+            <div className="text-xs text-slate-500">Latched Fault</div>
+            <div className="text-2xl font-bold mt-1">
+              {telemetry?.latched_fault ? "YES" : "NO"}
+            </div>
+            <div className="text-xs text-slate-500 mt-1">
+              Max Sensor Age:{" "}
+              {Math.max(0, ...Object.values(telemetry?.sensor_ages_sec ?? { x: 0 })).toFixed(2)}s
+            </div>
+          </div>
+        </section>
 
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
-          <p className="text-xs text-slate-400 uppercase">Sensor Freshness (&le; 2.0s)</p>
-          <div className="mt-1 space-y-1 text-xs font-mono">
-            {data?.sensor_ages_sec ? (
-              Object.entries(data.sensor_ages_sec).map(([k, v]: [string, any]) => (
-                <div key={k} className="flex justify-between">
-                  <span className="truncate max-w-[150px]">{k.replace("node_5_", "")}</span>
-                  <span className={v > 2.0 ? "text-red-400 font-bold" : "text-emerald-400"}>{v}s</span>
+        {/* Priority Channels */}
+        <section className="rounded-lg border border-slate-200 bg-white p-4 space-y-3">
+          <h2 className="text-base font-semibold">Priority Encoding Channels</h2>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {(telemetry?.channels ?? []).map((ch) => (
+              <div
+                key={ch.channel_id}
+                className="rounded border border-slate-200 p-3 bg-slate-50 space-y-1"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-sm font-semibold">{ch.label}</span>
+                  <span className="text-xs font-mono px-2 py-0.5 rounded bg-white border border-slate-200">
+                    {ch.status}
+                  </span>
                 </div>
-              ))
-            ) : (
-              <span>Waiting for telemetry...</span>
-            )}
+                <div className="text-xs text-slate-600">
+                  Allocated: <strong>{ch.allocated_w.toFixed(2)} W</strong> (Req:{" "}
+                  {ch.requested_w.toFixed(2)} W)
+                </div>
+                <div className="text-xs text-slate-600">
+                  PWM / Output Duty: <strong>{ch.duty_pct.toFixed(1)}%</strong>
+                </div>
+              </div>
+            ))}
           </div>
-        </div>
-      </section>
+        </section>
 
-      {/* Live Measured vs. Forecasted Demand Trend Chart */}
-      <section className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-2">
-        <div className="flex items-center justify-between">
-          <h2 className="text-sm font-semibold uppercase text-slate-300">
-            Demand Trend (Rolling ~40s Window)
-          </h2>
-          <span className="text-xs text-slate-400 font-mono">
-            Red dashed line = Active Power Budget ({data?.budget_watts?.toFixed(1) ?? budget} W)
-          </span>
-        </div>
-        <div className="h-64 w-full">
-          <ResponsiveContainer width="100%" height="100%">
-            <LineChart data={trend}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-              <XAxis dataKey="time" stroke="#94a3b8" tick={{ fontSize: 11 }} />
-              <YAxis stroke="#94a3b8" tick={{ fontSize: 11 }} domain={[0, "auto"]} unit="W" />
-              <Tooltip
-                contentStyle={{ backgroundColor: "#0f172a", borderColor: "#334155", fontSize: "12px" }}
+        {/* Budget & Fault Controls */}
+        <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <form
+            onSubmit={handleBudgetUpdate}
+            className="rounded-lg border border-slate-200 bg-white p-4 space-y-3"
+          >
+            <h2 className="text-base font-semibold">Set Station Power Budget (W)</h2>
+            <div className="flex gap-2">
+              <input
+                type="number"
+                step="0.5"
+                value={budgetInput}
+                onChange={(e) => setBudgetInput(e.target.value)}
+                className="w-40 rounded border border-slate-300 px-3 py-1.5 text-sm"
               />
-              <Legend wrapperStyle={{ fontSize: "12px" }} />
-              <ReferenceLine
-                y={Number(data?.budget_watts ?? budget)}
-                stroke="#f87171"
-                strokeDasharray="4 4"
-                label={{ value: "Budget", fill: "#f87171", fontSize: 11 }}
-              />
-              <Line
-                type="monotone"
-                dataKey="measured_w"
-                name="Measured Load (W)"
-                stroke="#38bdf8"
-                strokeWidth={2}
-                dot={false}
-                isAnimationActive={false}
-              />
-              <Line
-                type="monotone"
-                dataKey="forecast_5s_w"
-                name="5s Ridge Forecast (W)"
-                stroke="#34d399"
-                strokeWidth={2}
-                strokeDasharray="5 5"
-                dot={false}
-                isAnimationActive={false}
-              />
-            </LineChart>
-          </ResponsiveContainer>
-        </div>
-      </section>
+              <button
+                type="submit"
+                className="rounded bg-blue-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-blue-700"
+              >
+                Apply Budget
+              </button>
+            </div>
+          </form>
 
-      {/* Operator Policy Controls & Acceptance Test Suite */}
-      <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
-          <h2 className="text-sm font-semibold uppercase text-slate-300">Approved Policy Envelope Control</h2>
-          <label className="block text-xs text-slate-400">
-            Station Power Budget: <span className="text-slate-100 font-bold">{budget.toFixed(1)} W</span> (2.0 W – 15.0 W)
-          </label>
-          <input
-            type="range"
-            min={2.0}
-            max={15.0}
-            step={0.5}
-            value={budget}
-            onChange={(e) => updateBudget(parseFloat(e.target.value))}
-            className="w-full accent-cyan-400"
-          />
-          <div className="pt-2">
-            <button
-              onClick={() => runAction("/api/control/reset", "Manual Operator Reset")}
-              className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold"
-            >
-              Manual Station Reset (Clear Latch)
-            </button>
+          <div className="rounded-lg border border-slate-200 bg-white p-4 space-y-3">
+            <h2 className="text-base font-semibold">Safety & Fault Simulation Controls</h2>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => triggerAction("/api/control/reset", "Manual Reset")}
+                className="rounded bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700"
+              >
+                Manual Reset
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  triggerAction("/api/test/toggle-sensor-disconnect", "Toggle Sensor Disconnect")
+                }
+                className="rounded bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-700"
+              >
+                Toggle Sensor Disconnect
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  triggerAction("/api/test/replay-duplicate-command", "Replay Duplicate Command")
+                }
+                className="rounded bg-slate-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
+              >
+                Replay Dup Command
+              </button>
+              <button
+                type="button"
+                onClick={() => triggerAction("/api/test/send-expired-command", "Expired Command")}
+                className="rounded bg-slate-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
+              >
+                Send Expired Cmd
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  triggerAction("/api/test/inject-actuator-fault", "Inject Actuator Fault")
+                }
+                className="rounded bg-red-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-700"
+              >
+                Inject Actuator Fault
+              </button>
+            </div>
           </div>
-        </div>
+        </section>
 
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
-          <h2 className="text-sm font-semibold uppercase text-slate-300">Required Acceptance & Fault Injection Tests</h2>
-          <div className="flex flex-wrap gap-2">
+        {/* Diagnostics Feed */}
+        <section className="rounded-lg border border-slate-200 bg-white p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-semibold">
+              Telemetry & Command Diagnostics ({diagnostics.length})
+            </h2>
             <button
-              onClick={() => runAction("/api/test/toggle-sensor-disconnect", "Toggle Sensor Disconnect")}
-              className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-xs font-semibold"
+              type="button"
+              onClick={fetchDiagnostics}
+              className="text-xs text-blue-600 hover:underline"
             >
-              1. Toggle Sensor Disconnect (&gt;2s Stale)
-            </button>
-            <button
-              onClick={() => runAction("/api/test/replay-duplicate-command", "Replay Duplicate Command ID")}
-              className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold"
-            >
-              2. Replay Duplicate Command ID
-            </button>
-            <button
-              onClick={() => runAction("/api/test/send-expired-command", "Send Expired Command")}
-              className="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 text-xs font-semibold"
-            >
-              3. Send Expired Command
-            </button>
-            <button
-              onClick={() => runAction("/api/test/inject-actuator-fault", "Inject Actuator Feedback Fault")}
-              className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-semibold"
-            >
-              4. Inject Actuator Fault (Latch)
+              Refresh
             </button>
           </div>
-          <pre className="text-xs font-mono bg-slate-950 p-2.5 rounded border border-slate-800 overflow-x-auto text-slate-300">
-            {testLog}
-          </pre>
-        </div>
-      </section>
-
-      {/* Live 5-Link Minimum Data Contract Chain */}
-      <section className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
-        <h2 className="text-sm font-semibold uppercase text-slate-300">
-          Live Traceable Event Chain (Sensor &rarr; Inference &rarr; Decision &rarr; Command &rarr; Feedback)
-        </h2>
-        <div className="grid grid-cols-1 md:grid-cols-5 gap-3 text-xs font-mono">
-          <div className="bg-slate-950 p-3 rounded border border-slate-800">
-            <p className="text-cyan-400 font-bold mb-1">1. SENSOR EVENT</p>
-            <pre className="whitespace-pre-wrap break-all text-slate-300">
-              {JSON.stringify(chain.sensor, null, 2)}
-            </pre>
-          </div>
-          <div className="bg-slate-950 p-3 rounded border border-slate-800">
-            <p className="text-indigo-400 font-bold mb-1">2. MODEL INFERENCE</p>
-            <pre className="whitespace-pre-wrap break-all text-slate-300">
-              {JSON.stringify(chain.inference, null, 2)}
-            </pre>
-          </div>
-          <div className="bg-slate-950 p-3 rounded border border-slate-800">
-            <p className="text-amber-400 font-bold mb-1">3. POLICY DECISION</p>
-            <pre className="whitespace-pre-wrap break-all text-slate-300">
-              {JSON.stringify(chain.decision, null, 2)}
-            </pre>
-          </div>
-          <div className="bg-slate-950 p-3 rounded border border-slate-800">
-            <p className="text-purple-400 font-bold mb-1">4. EXPLICIT COMMAND</p>
-            <pre className="whitespace-pre-wrap break-all text-slate-300">
-              {JSON.stringify(chain.command, null, 2)}
-            </pre>
-          </div>
-          <div className="bg-slate-950 p-3 rounded border border-slate-800">
-            <p className="text-emerald-400 font-bold mb-1">5. CONTROLLER FEEDBACK</p>
-            <pre className="whitespace-pre-wrap break-all text-slate-300">
-              {JSON.stringify(chain.feedback, null, 2)}
-            </pre>
-          </div>
-        </div>
-      </section>
+          {diagnostics.length === 0 ? (
+            <p className="text-xs text-slate-500">No rejected frames or fault events recorded.</p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-500">
+                    <th className="py-1.5 pr-3">Time (UTC)</th>
+                    <th className="py-1.5 pr-3">Category</th>
+                    <th className="py-1.5 pr-3">Reason Code</th>
+                    <th className="py-1.5">Detail</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {diagnostics.map((ev, idx) => (
+                    <tr key={`${ev.timestamp_utc}-${idx}`} className="border-b border-slate-100">
+                      <td className="py-1.5 pr-3 font-mono">{ev.timestamp_utc}</td>
+                      <td className="py-1.5 pr-3 font-semibold">{ev.category}</td>
+                      <td className="py-1.5 pr-3 font-mono">{ev.reason_code}</td>
+                      <td className="py-1.5 font-mono">{JSON.stringify(ev.detail)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      </div>
     </main>
   );
 }

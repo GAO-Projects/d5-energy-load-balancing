@@ -1,53 +1,126 @@
+from __future__ import annotations
+
 from collections import deque
-import numpy as np
-from sklearn.linear_model import Ridge
-from app.config import settings
-from app.schemas import SensorEventContract
+from dataclasses import dataclass
+from typing import Iterable
 
 
-class PowerForecaster:
-    def __init__(self, max_events: int = 150) -> None:
-        self._events: deque[SensorEventContract] = deque(maxlen=max_events)
-        self._latest_by_sensor: dict[str, float] = {}
-        self._history_1hz: deque[float] = deque(maxlen=60)
-        self._model_5s = Ridge(alpha=1.0)
-        self._model_10s = Ridge(alpha=1.0)
+@dataclass
+class ForecastResult:
+    predicted_total_w: float
+    predicted_ch1_w: float
+    predicted_ch2_w: float
+    predicted_ch3_w: float
+    horizon_s: float
+    margin_w: float
+    model_version: str
 
-    def push_sample(self, evt: SensorEventContract) -> None:
-        if any("FAULT" in f or "DUPLICATE" in f for f in evt.quality_flags):
+
+class EnergyForecaster:
+    """Short-horizon exponentially weighted + linear-trend power forecaster."""
+
+    def __init__(
+        self,
+        alpha: float = 0.35,
+        trend_alpha: float = 0.20,
+        horizon_s: float = 5.0,
+        base_margin_w: float = 0.75,
+        history_size: int = 120,
+        model_version: str = "ewma_trend_v1",
+    ) -> None:
+        self.alpha = min(0.95, max(0.05, alpha))
+        self.trend_alpha = min(0.95, max(0.05, trend_alpha))
+        self.horizon_s = horizon_s
+        self.base_margin_w = base_margin_w
+        self.model_version = model_version
+
+        self._history: deque[tuple[float, float, float, float]] = deque(maxlen=history_size)
+        self._level_total: float | None = None
+        self._trend_total: float = 0.0
+        self._ch1_ewma: float | None = None
+        self._ch2_ewma: float | None = None
+        self._ch3_ewma: float | None = None
+
+    def update(
+        self,
+        timestamp_mono: float,
+        ch1_w: float,
+        ch2_w: float,
+        ch3_w: float,
+    ) -> None:
+        c1 = max(0.0, float(ch1_w))
+        c2 = max(0.0, float(ch2_w))
+        c3 = max(0.0, float(ch3_w))
+        total = c1 + c2 + c3
+
+        if self._level_total is None:
+            self._level_total = total
+            self._ch1_ewma = c1
+            self._ch2_ewma = c2
+            self._ch3_ewma = c3
+            self._history.append((timestamp_mono, c1, c2, c3))
             return
-        self._events.append(evt)
-        self._latest_by_sensor[evt.sensor_id] = evt.values["power_w"]
-        if len(self._events) % 3 == 0:
-            self._history_1hz.append(self.current_total_watts())
 
-    def current_total_watts(self) -> float:
-        return sum(self._latest_by_sensor.values())
+        prev_ts, _, _, _ = self._history[-1]
+        dt = max(0.05, timestamp_mono - prev_ts)
 
-    def recent_events(self, limit: int = 15) -> list[SensorEventContract]:
-        return list(self._events)[-limit:]
+        prev_level = self._level_total
+        next_level = self.alpha * total + (1.0 - self.alpha) * prev_level
+        instant_slope = (next_level - prev_level) / dt
+        self._trend_total = self.trend_alpha * instant_slope + (1.0 - self.trend_alpha) * self._trend_total
+        self._level_total = next_level
 
-    def predict(self, is_fresh: bool) -> tuple[float, float, float, str]:
-        if not is_fresh:
-            cur = self.current_total_watts()
-            return cur, cur, settings.SAFETY_MARGIN_WATTS, "STALE_INPUT"
+        self._ch1_ewma = self.alpha * c1 + (1.0 - self.alpha) * (self._ch1_ewma if self._ch1_ewma is not None else c1)
+        self._ch2_ewma = self.alpha * c2 + (1.0 - self.alpha) * (self._ch2_ewma if self._ch2_ewma is not None else c2)
+        self._ch3_ewma = self.alpha * c3 + (1.0 - self.alpha) * (self._ch3_ewma if self._ch3_ewma is not None else c3)
 
-        vals = list(self._history_1hz)
-        if len(vals) < 12:
-            cur = self.current_total_watts()
-            return cur, cur, settings.SAFETY_MARGIN_WATTS, "INSUFFICIENT_HISTORY"
+        self._history.append((timestamp_mono, c1, c2, c3))
 
-        X = np.array([[vals[i - 2], vals[i - 1], vals[i]] for i in range(2, len(vals) - 2)])
-        y5 = np.array([vals[i + 1] for i in range(2, len(vals) - 2)])
-        y10 = np.array([vals[i + 2] for i in range(2, len(vals) - 2)])
+    def predict(self, calibration_bias_w: float = 0.0, extra_margin_w: float = 0.0) -> ForecastResult:
+        if not self._history or self._level_total is None:
+            margin = round(self.base_margin_w + max(0.0, extra_margin_w), 3)
+            return ForecastResult(
+                predicted_total_w=0.0,
+                predicted_ch1_w=0.0,
+                predicted_ch2_w=0.0,
+                predicted_ch3_w=0.0,
+                horizon_s=self.horizon_s,
+                margin_w=margin,
+                model_version=self.model_version,
+            )
 
-        self._model_5s.fit(X, y5)
-        self._model_10s.fit(X, y10)
+        # Dampen slope over horizon so brief spikes do not cause runaway extrapolation
+        damped_horizon = min(self.horizon_s, 3.0)
+        raw_total = self._level_total + self._trend_total * damped_horizon + calibration_bias_w
+        pred_total = round(max(0.0, raw_total), 3)
 
-        x_now = np.array([[vals[-3], vals[-2], vals[-1]]])
-        pred_5s = float(self._model_5s.predict(x_now)[0])
-        pred_10s = float(self._model_10s.predict(x_now)[0])
+        c1 = max(0.0, self._ch1_ewma or 0.0)
+        c2 = max(0.0, self._ch2_ewma or 0.0)
+        c3 = max(0.0, self._ch3_ewma or 0.0)
+        raw_sum = c1 + c2 + c3
 
-        residuals = np.abs(y5 - self._model_5s.predict(X))
-        margin = max(settings.SAFETY_MARGIN_WATTS, float(np.percentile(residuals, 95)))
-        return pred_5s, pred_10s, margin, "VALID"
+        if raw_sum > 1e-6:
+            scale = pred_total / raw_sum
+            pred_c1 = round(c1 * scale, 3)
+            pred_c2 = round(c2 * scale, 3)
+            pred_c3 = round(max(0.0, pred_total - pred_c1 - pred_c2), 3)
+        else:
+            pred_c1 = 0.0
+            pred_c2 = 0.0
+            pred_c3 = 0.0
+
+        volatility_pad = abs(self._trend_total) * 0.25
+        margin = round(self.base_margin_w + max(0.0, extra_margin_w) + volatility_pad, 3)
+
+        return ForecastResult(
+            predicted_total_w=pred_total,
+            predicted_ch1_w=pred_c1,
+            predicted_ch2_w=pred_c2,
+            predicted_ch3_w=pred_c3,
+            horizon_s=self.horizon_s,
+            margin_w=margin,
+            model_version=self.model_version,
+        )
+
+    def recent_samples(self) -> Iterable[tuple[float, float, float, float]]:
+        return list(self._history)

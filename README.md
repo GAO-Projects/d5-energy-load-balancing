@@ -103,12 +103,7 @@ docker compose up --build -d
 python hardware_simulator.py
 Frontend dashboard: http://localhost:3000
 ```
-
-Health check: http://localhost:8000/api/health
-
-Rejection & sequence diagnostics: http://localhost:8000/api/telemetry/diagnostics
-
-Audit CSV export: http://localhost:8000/api/export/csv
+[![Architecture diagram of gao-projects/d5-energy-load-balancing](https://gitdiagram.com/gao-projects/d5-energy-load-balancing/diagram.png)](https://gitdiagram.com/gao-projects/d5-energy-load-balancing?utm_source=readme&utm_medium=picture)
 
 If you have any questions regarding the development of this project, please feel free to reach out to me via Teams or E-Mail.
 
